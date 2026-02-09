@@ -453,6 +453,45 @@ class test_asynloop:
 
         x.hub.timer.call_repeatedly.assert_not_called()
 
+    def test_asynloop_does_not_reset_hub_on_exit(self):
+        """Test that asynloop does not call hub.reset() when exiting.
+
+        This preserves timers during graceful shutdown so heartbeats can continue
+        to be sent while the pool drains tasks.
+        """
+        x = X(self.app)
+        x.hub.reset = Mock(name='hub.reset')
+        x.blueprint.state = CLOSE
+
+        asynloop(*x.args)
+
+        # hub.reset should NOT be called when asynloop exits
+        x.hub.reset.assert_not_called()
+
+    def test_asynloop_continues_on_stopiteration(self):
+        """Test that asynloop recreates the loop on StopIteration."""
+        x = X(self.app)
+
+        # Make create_loop return an iterator that raises StopIteration
+        # on first call, then returns a proper iterator
+        loop_count = [0]
+        def make_loop():
+            loop_count[0] += 1
+            if loop_count[0] == 1:
+                # First loop iteration exhausts immediately
+                return iter([])
+            else:
+                # Second loop - close immediately
+                x.close()
+                return iter([None])
+
+        x.hub.create_loop = make_loop
+
+        asynloop(*x.args)
+
+        # Should have created loop twice (once initially, once after StopIteration)
+        assert loop_count[0] == 2
+
 
 class test_synloop:
 

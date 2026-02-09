@@ -572,6 +572,277 @@ class test_TaskPool:
         pool.on_close()
         pool._pool.close.assert_not_called()
 
+    @patch('celery.concurrency.prefork.get_event_loop')
+    def test_on_stop_with_hub_fires_timers(self, mock_get_event_loop):
+        pool = TaskPool(10)
+        mock_pool = Mock(name='pool')
+        mock_pool._state = mp.RUN
+        pool._pool = mock_pool
+
+        mock_hub = Mock(name='hub')
+        mock_get_event_loop.return_value = mock_hub
+        mock_timer_thread = Mock(name='timer_thread')
+
+        with patch('celery.concurrency.prefork.threading.Thread') as mock_thread:
+            mock_thread.return_value = mock_timer_thread
+            pool.on_stop()
+
+        mock_pool.close.assert_called_with()
+        mock_pool.join.assert_called_with()
+        mock_get_event_loop.assert_called_once()
+        mock_thread.assert_called_once()
+        assert mock_thread.call_args[1]['daemon'] is True
+        mock_timer_thread.start.assert_called_once()
+        mock_timer_thread.join.assert_called_once_with(timeout=1.0)
+
+    @patch('celery.concurrency.prefork.get_event_loop')
+    @patch('celery.concurrency.prefork.threading.Thread')
+    @patch('celery.concurrency.prefork.threading.Event')
+    def test_on_stop_timer_thread_handles_exceptions(
+        self,
+        mock_event_class,
+        mock_thread,
+        mock_get_event_loop,
+    ):
+        pool = TaskPool(10)
+        mock_pool = Mock(name='pool')
+        mock_pool._state = mp.RUN
+        pool._pool = mock_pool
+
+        mock_hub = Mock(name='hub')
+        mock_hub.fire_timers.side_effect = [Exception("Hub error"), None]
+        mock_get_event_loop.return_value = mock_hub
+
+        mock_shutdown_event = Mock(name='shutdown_event')
+        # Simulate two loop iterations and then shutdown
+        mock_shutdown_event.is_set.side_effect = [False, False, True]
+        mock_event_class.return_value = mock_shutdown_event
+
+        thread_target = None
+
+        def capture_thread(*args, **kwargs):
+            nonlocal thread_target
+            thread_target = kwargs['target']
+            mock_timer_thread = Mock(name='timer_thread')
+            return mock_timer_thread
+
+        mock_thread.side_effect = capture_thread
+
+        pool.on_stop()
+
+        with patch('celery.concurrency.prefork.time.sleep'):
+            thread_target()
+
+        # Should match number of loop iterations allowed by mock_shutdown_event.is_set.side_effect
+        assert mock_hub.fire_timers.call_count == 2
+
+    @patch('celery.concurrency.prefork.get_event_loop')
+    def test_on_stop_no_hub(self, mock_get_event_loop):
+        pool = TaskPool(10)
+        mock_pool = Mock(name='pool')
+        mock_pool._state = mp.RUN
+        pool._pool = mock_pool
+
+        mock_get_event_loop.return_value = None
+
+        pool.on_stop()
+
+        mock_pool.close.assert_called_with()
+        mock_pool.join.assert_called_with()
+        mock_get_event_loop.assert_called_once()
+
+    @patch('celery.concurrency.prefork.get_event_loop')
+    @patch('celery.concurrency.prefork.threading.Thread')
+    def test_on_stop_timer_thread_timeout_warning(self, mock_thread, mock_get_event_loop):
+        """Test that a warning is logged if timer thread doesn't terminate cleanly."""
+        pool = TaskPool(10)
+        mock_pool = Mock(name='pool')
+        mock_pool._state = mp.RUN
+        pool._pool = mock_pool
+
+        mock_hub = Mock(name='hub')
+        mock_get_event_loop.return_value = mock_hub
+
+        mock_timer_thread = Mock(name='timer_thread')
+        mock_timer_thread.is_alive.return_value = True
+        mock_thread.return_value = mock_timer_thread
+
+        with patch('celery.concurrency.prefork.logger') as mock_logger:
+            pool.on_stop()
+            mock_logger.warning.assert_called_once()
+            warning_message = mock_logger.warning.call_args[0][0]
+            assert 'Timer thread' in warning_message
+            assert 'did not terminate cleanly' in warning_message
+
+    @patch('celery.concurrency.prefork.get_event_loop')
+    @patch('celery.concurrency.prefork.threading.Thread')
+    def test_on_stop_timer_thread_clean_shutdown(self, mock_thread, mock_get_event_loop):
+        """Test that no warning is logged when timer thread terminates cleanly."""
+        pool = TaskPool(10)
+        mock_pool = Mock(name='pool')
+        mock_pool._state = mp.RUN
+        pool._pool = mock_pool
+
+        mock_hub = Mock(name='hub')
+        mock_get_event_loop.return_value = mock_hub
+
+        mock_timer_thread = Mock(name='timer_thread')
+        mock_timer_thread.is_alive.return_value = False
+        mock_thread.return_value = mock_timer_thread
+
+        with patch('celery.concurrency.prefork.logger') as mock_logger:
+            pool.on_stop()
+            # Warning should not be called
+            assert not any('did not terminate cleanly' in str(call)
+                          for call in mock_logger.warning.call_args_list)
+
+    @patch('celery.concurrency.prefork.get_event_loop')
+    @patch('celery.concurrency.prefork.threading.Thread')
+    def test_on_stop_with_hub_fires_timers_repeatedly(self, mock_thread, mock_get_event_loop):
+        """Test that hub.fire_timers() is called repeatedly during shutdown."""
+        pool = TaskPool(10)
+        mock_pool = Mock(name='pool')
+        mock_pool._state = mp.RUN
+        pool._pool = mock_pool
+
+        mock_hub = Mock(name='hub')
+        mock_get_event_loop.return_value = mock_hub
+
+        thread_target = None
+        def capture_thread(*args, **kwargs):
+            nonlocal thread_target
+            thread_target = kwargs['target']
+            return Mock(name='timer_thread')
+
+        mock_thread.side_effect = capture_thread
+
+        with patch('celery.concurrency.prefork.threading.Event') as mock_event_class:
+            mock_shutdown_event = Mock(name='shutdown_event')
+            # Simulate 5 loop iterations before shutdown
+            mock_shutdown_event.is_set.side_effect = [False] * 5 + [True]
+            mock_event_class.return_value = mock_shutdown_event
+
+            pool.on_stop()
+
+            # Execute the timer thread function
+            with patch('celery.concurrency.prefork.time.sleep'):
+                thread_target()
+
+            # fire_timers should be called 5 times (once per iteration)
+            assert mock_hub.fire_timers.call_count == 5
+
+    @patch('celery.concurrency.prefork.get_event_loop')
+    @patch('celery.concurrency.prefork.threading.Thread')
+    def test_on_stop_timer_thread_daemon(self, mock_thread, mock_get_event_loop):
+        """Test that timer thread is created as a daemon thread."""
+        pool = TaskPool(10)
+        mock_pool = Mock(name='pool')
+        mock_pool._state = mp.RUN
+        pool._pool = mock_pool
+
+        mock_hub = Mock(name='hub')
+        mock_get_event_loop.return_value = mock_hub
+
+        pool.on_stop()
+
+        # Verify thread was created as daemon
+        assert mock_thread.call_args[1]['daemon'] is True
+        # Verify thread has correct name
+        assert 'prefork-timer-shutdown' in mock_thread.call_args[1]['name']
+
+    @patch('celery.concurrency.prefork.get_event_loop')
+    @patch('celery.concurrency.prefork.threading.Thread')
+    def test_on_stop_shutdown_event_set_after_join(self, mock_thread, mock_get_event_loop):
+        """Test that shutdown event is set after pool.join() completes."""
+        pool = TaskPool(10)
+        mock_pool = Mock(name='pool')
+        mock_pool._state = mp.RUN
+        pool._pool = mock_pool
+
+        mock_hub = Mock(name='hub')
+        mock_get_event_loop.return_value = mock_hub
+
+        join_called = []
+        shutdown_event_mock = Mock(name='shutdown_event')
+
+        def track_join():
+            # At this point, shutdown event should not be set yet
+            join_called.append(True)
+
+        mock_pool.join.side_effect = track_join
+
+        with patch('celery.concurrency.prefork.threading.Event') as mock_event_class:
+            mock_event_class.return_value = shutdown_event_mock
+
+            pool.on_stop()
+
+            # Verify join was called before shutdown event was set
+            assert len(join_called) == 1
+            # Verify shutdown event.set() was called after join
+            shutdown_event_mock.set.assert_called_once()
+
+    @patch('celery.concurrency.prefork.get_event_loop')
+    def test_on_stop_pool_none_no_action(self, mock_get_event_loop):
+        """Test that on_stop handles pool being None gracefully."""
+        pool = TaskPool(10)
+        pool._pool = None
+
+        pool.on_stop()
+
+        # Should not raise an exception and should not call get_event_loop
+        mock_get_event_loop.assert_not_called()
+
+    @patch('celery.concurrency.prefork.get_event_loop')
+    def test_on_stop_pool_closed_state_no_action(self, mock_get_event_loop):
+        """Test that on_stop doesn't proceed if pool is not in RUN or CLOSE state."""
+        pool = TaskPool(10)
+        mock_pool = Mock(name='pool')
+        mock_pool._state = 999  # Not RUN or CLOSE
+        pool._pool = mock_pool
+
+        pool.on_stop()
+
+        # Should not proceed with shutdown logic
+        mock_get_event_loop.assert_not_called()
+        mock_pool.close.assert_not_called()
+
+    @patch('celery.concurrency.prefork.get_event_loop')
+    @patch('celery.concurrency.prefork.threading.Thread')
+    def test_on_stop_timer_thread_sleeps_between_iterations(self, mock_thread, mock_get_event_loop):
+        """Test that timer thread sleeps 0.5s between fire_timers calls."""
+        pool = TaskPool(10)
+        mock_pool = Mock(name='pool')
+        mock_pool._state = mp.RUN
+        pool._pool = mock_pool
+
+        mock_hub = Mock(name='hub')
+        mock_get_event_loop.return_value = mock_hub
+
+        thread_target = None
+        def capture_thread(*args, **kwargs):
+            nonlocal thread_target
+            thread_target = kwargs['target']
+            return Mock(name='timer_thread')
+
+        mock_thread.side_effect = capture_thread
+
+        with patch('celery.concurrency.prefork.threading.Event') as mock_event_class:
+            with patch('celery.concurrency.prefork.time.sleep') as mock_sleep:
+                mock_shutdown_event = Mock(name='shutdown_event')
+                # Three iterations then stop
+                mock_shutdown_event.is_set.side_effect = [False, False, False, True]
+                mock_event_class.return_value = mock_shutdown_event
+
+                pool.on_stop()
+
+                # Execute the timer thread function
+                thread_target()
+
+                # sleep should be called 3 times with 0.5 seconds
+                assert mock_sleep.call_count == 3
+                for call in mock_sleep.call_args_list:
+                    assert call[0][0] == 0.5
+
     def test_apply_async(self):
         pool = TaskPool(10)
         pool.start()

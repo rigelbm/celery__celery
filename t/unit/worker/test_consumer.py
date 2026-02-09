@@ -376,12 +376,11 @@ class test_Consumer(ConsumerTestCase):
         c = self.get_consumer()
         c.register_with_event_loop(Mock(name='loop'))
 
-    def test_on_close_clears_semaphore_timer_and_reqs(self):
+    def test_on_close_clears_semaphore_and_reqs(self):
         with patch('celery.worker.consumer.consumer.reserved_requests') as res:
             c = self.get_consumer()
             c.on_close()
             c.controller.semaphore.clear.assert_called_with()
-            c.timer.clear.assert_called_with()
             res.clear.assert_called_with()
             c.pool.flush.assert_called_with()
 
@@ -389,6 +388,23 @@ class test_Consumer(ConsumerTestCase):
             c.timer = None
             c.pool = None
             c.on_close()
+
+    def test_on_close_does_not_clear_timer(self):
+        """Test that on_close does not clear timers.
+
+        Timers should be preserved during shutdown so that heartbeats can continue
+        to be sent while the pool drains tasks. The timer component itself is
+        responsible for cleaning up timers when it shuts down.
+        """
+        with patch('celery.worker.consumer.consumer.reserved_requests'):
+            c = self.get_consumer()
+            c.timer = Mock(name='timer')
+            c.timer.clear = Mock(name='timer.clear')
+
+            c.on_close()
+
+            # timer.clear should NOT be called
+            c.timer.clear.assert_not_called()
 
     def test_connect_error_handler(self):
         self.app._connection = _amqp_connection()

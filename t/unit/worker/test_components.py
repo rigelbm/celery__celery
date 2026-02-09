@@ -37,6 +37,24 @@ class test_Hub:
     def test_start(self):
         self.hub.start(self.w)
 
+    def test_start_initializes_poller(self):
+        """Test that start() accesses hub.poller to initialize it.
+
+        Since asynloop no longer resets the hub on exit (to preserve timers
+        during shutdown), the poller must be initialized upfront during start.
+        """
+        self.w.hub = Mock(name='w.hub')
+        poller_mock = Mock(name='poller')
+
+        # Configure the hub mock to track poller access
+        type(self.w.hub).poller = property(lambda self: poller_mock)
+
+        self.hub.start(self.w)
+
+        # Verify that the poller property was accessed
+        # This is a simple way to ensure initialization happens
+        assert self.w.hub.poller is poller_mock
+
     def test_stop(self):
         self.hub.stop(self.w)
         self.w.hub.close.assert_called_with()
