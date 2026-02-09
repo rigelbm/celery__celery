@@ -12,8 +12,6 @@ from kombu.utils.objects import cached_property
 
 from celery import _state, signals
 from celery.exceptions import FixupWarning, ImproperlyConfigured
-from celery.worker import WorkController
-
 if TYPE_CHECKING:
     from types import ModuleType
     from typing import Protocol
@@ -132,7 +130,15 @@ class DjangoWorkerFixup:
 
     def __init__(self, app: "Celery", worker: Optional["WorkController"] = None) -> None:
         self.app = app
-        self.worker = worker or WorkController(app)
+        # IMPORTANT:
+        # Don't create a worker instance here.
+        #
+        # This fixup can be initialized from code paths that run before an
+        # actual worker exists (e.g. signal handlers used by monitoring tools
+        # like Flower, or during module import). Instantiating WorkController
+        # here would emit signals (worker_init) and can trigger the Django
+        # fixup again, leading to infinite recursion.
+        self.worker = worker
         self.db_reuse_max = self.app.conf.get('CELERY_DB_REUSE_MAX', None)
         self._db = cast("DjangoDBModule", import_module('django.db'))
         self._cache = import_module('django.core.cache')
@@ -217,7 +223,7 @@ class DjangoWorkerFixup:
             # Support Django < 4.1
             connections = self._db.connections.all()
 
-        is_prefork = "prefork" in self.worker.pool_cls.__module__
+        is_prefork = self._is_prefork_pool()
 
         for conn in connections:
             try:
@@ -232,6 +238,48 @@ class DjangoWorkerFixup:
                 str_exc = str(exc)
                 if 'closed' not in str_exc and 'not connected' not in str_exc:
                     raise
+
+
+    def _is_prefork_pool(self) -> bool:
+        """Return True if the worker pool implementation is prefork/processes.
+
+        During early initialization phases the pool information may be:
+        - a pool alias string (e.g. "prefork", "processes")
+        - a fully qualified symbol string
+        - a class
+        - unset (e.g. when no worker instance exists yet)
+
+        This method must not assume a specific type and must avoid triggering
+        worker initialization.
+        """
+        pool = None
+
+        if self.worker is not None:
+            pool = getattr(self.worker, "pool_cls", None)
+
+        # When no worker exists (or pool_cls isn't available yet), fall back
+        # to configuration. This is best-effort and must remain side-effect free.
+        if pool is None:
+            pool = self.app.conf.get("worker_pool") or self.app.conf.get("pool")
+
+        if isinstance(pool, str):
+            # common aliases
+            if pool in {"prefork", "processes"}:
+                return True
+            # allow both "celery.concurrency.prefork:TaskPool" and other paths
+            return "prefork" in pool
+
+        module = getattr(pool, "__module__", None)
+        if module:
+            return "prefork" in module
+
+        # pool may be an instance - check the type too.
+        pool_type = type(pool)
+        module = getattr(pool_type, "__module__", None)
+        if module:
+            return "prefork" in module
+
+        return False
 
     def close_cache(self) -> None:
         try:
