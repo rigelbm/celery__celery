@@ -173,16 +173,25 @@ class InterfaceError(Exception):
 class test_DjangoWorkerFixup(FixupCase):
     Fixup = DjangoWorkerFixup
 
+    @contextmanager
+    def fixup_context(self, app, **kwargs):
+        with patch('celery.fixups.django.DjangoWorkerFixup.validate_models'):
+            with patch('celery.fixups.django.symbol_by_name') as symbyname:
+                with patch('celery.fixups.django.import_module') as impmod:
+                    worker = Mock()
+                    worker.pool_cls = Mock(__module__='celery.concurrency.prefork')
+                    f = self.Fixup(app, **kwargs)
+                    f.worker = worker
+                    yield f, impmod, symbyname
+
     def test_init(self):
         with self.fixup_context(self.app) as (f, importmod, sym):
             assert f
 
     def test_install(self):
-        worker = Mock()
-        worker.pool_cls = Mock(__module__='celery.concurrency.prefork')
         self.app.conf = {'CELERY_DB_REUSE_MAX': None}
         self.app.loader = Mock()
-        with self.fixup_context(self.app, worker=worker) as (f, _, _):
+        with self.fixup_context(self.app) as (f, _, _):
             with patch('celery.fixups.django.signals') as sigs:
                 f.install()
                 sigs.beat_embedded_init.connect.assert_called_with(
@@ -410,3 +419,185 @@ class test_DjangoWorkerFixup(FixupCase):
         f = self.Fixup(self.app)
         f.django_setup()
         django.setup.assert_called_with()
+
+    def test_pool_cls_as_string_no_attribute_error(self):
+        """Test that pool_cls as string doesn't cause AttributeError."""
+        with self.fixup_context(self.app) as (f, _, _):
+            # Simulate pool_cls being a string (as it may be during initialization)
+            f.worker.pool_cls = 'prefork'
+
+            conn = Mock()
+            conn.alias = "default"
+            f._db.connections.all = Mock(return_value=[conn])
+
+            # Should not raise AttributeError when checking pool type
+            f._close_database()
+            conn.close.assert_called_with()
+
+    def test_pool_cls_as_string_solo(self):
+        """Test that pool_cls as 'solo' string is recognized correctly."""
+        with self.fixup_context(self.app) as (f, _, _):
+            f.worker.pool_cls = 'solo'
+
+            conn = Mock()
+            conn.alias = "default"
+            conn.close_pool = Mock()
+            f._db.connections.all = Mock(return_value=[conn])
+
+            class DJSettings:
+                DATABASES = {"default": {"OPTIONS": {"pool": True}}}
+            f._settings = DJSettings
+
+            # Solo pool should not trigger close_pool
+            f._close_database()
+            conn.close.assert_called_with()
+            conn.close_pool.assert_not_called()
+
+    def test_worker_none_does_not_crash_close_database(self):
+        """Test that worker=None doesn't cause crash during _close_database."""
+        with self.fixup_context(self.app) as (f, _, _):
+            # Simulate uninitialized worker
+            f.worker = None
+
+            conn = Mock()
+            conn.alias = "default"
+            f._db.connections.all = Mock(return_value=[conn])
+
+            # Should not crash when worker is None
+            f._close_database()
+            conn.close.assert_called_with()
+
+    def test_init_without_worker_parameter_does_not_create_worker(self):
+        """Test that DjangoWorkerFixup can be instantiated without creating a worker."""
+        from celery.worker import WorkController
+
+        with patch('celery.fixups.django.symbol_by_name'):
+            with patch('celery.fixups.django.import_module'):
+                # Track if WorkController is instantiated
+                with patch.object(WorkController, '__init__', return_value=None) as mock_init:
+                    fixup = DjangoWorkerFixup(self.app)
+                    # WorkController should NOT be instantiated during DjangoWorkerFixup init
+                    mock_init.assert_not_called()
+
+    def test_pool_cls_class_object_with_module(self):
+        """Test that pool_cls as class object with __module__ works correctly."""
+        with self.fixup_context(self.app) as (f, _, _):
+            # Normal case: pool_cls is a class with __module__
+            pool_cls_mock = Mock(__module__='celery.concurrency.prefork')
+            f.worker.pool_cls = pool_cls_mock
+
+            conn = Mock()
+            conn.alias = "default"
+            conn.close_pool = Mock()
+            f._db.connections.all = Mock(return_value=[conn])
+
+            class DJSettings:
+                DATABASES = {"default": {"OPTIONS": {"pool": True}}}
+            f._settings = DJSettings
+
+            # Prefork pool should trigger close_pool
+            f._close_database()
+            conn.close.assert_called_with()
+            conn.close_pool.assert_called_with()
+
+    def test_pool_cls_thread_string(self):
+        """Test that pool_cls as 'thread' string is handled correctly."""
+        with self.fixup_context(self.app) as (f, _, _):
+            f.worker.pool_cls = 'thread'
+
+            conn = Mock()
+            conn.alias = "default"
+            conn.close_pool = Mock()
+            f._db.connections.all = Mock(return_value=[conn])
+
+            class DJSettings:
+                DATABASES = {"default": {"OPTIONS": {"pool": True}}}
+            f._settings = DJSettings
+
+            # Thread pool should not trigger close_pool
+            f._close_database()
+            conn.close.assert_called_with()
+            conn.close_pool.assert_not_called()
+
+    def test_pool_cls_eventlet_string(self):
+        """Test that pool_cls as 'eventlet' string is handled correctly."""
+        with self.fixup_context(self.app) as (f, _, _):
+            f.worker.pool_cls = 'eventlet'
+
+            conn = Mock()
+            conn.alias = "default"
+            conn.close_pool = Mock()
+            f._db.connections.all = Mock(return_value=[conn])
+
+            class DJSettings:
+                DATABASES = {"default": {"OPTIONS": {"pool": True}}}
+            f._settings = DJSettings
+
+            # Eventlet pool should not trigger close_pool
+            f._close_database()
+            conn.close.assert_called_with()
+            conn.close_pool.assert_not_called()
+
+    def test_pool_cls_string_prefork_with_pool_enabled(self):
+        """Test that string 'prefork' correctly triggers pool close."""
+        with self.fixup_context(self.app) as (f, _, _):
+            f.worker.pool_cls = 'prefork'
+
+            conn = Mock()
+            conn.alias = "default"
+            conn.close_pool = Mock()
+            f._db.connections.all = Mock(return_value=[conn])
+
+            class DJSettings:
+                DATABASES = {"default": {"OPTIONS": {"pool": True}}}
+            f._settings = DJSettings
+
+            # Prefork pool with string should trigger close_pool
+            f._close_database()
+            conn.close.assert_called_with()
+            conn.close_pool.assert_called_with()
+
+    def test_worker_fixup_property_does_not_trigger_recursion(self):
+        """Test that accessing worker_fixup property doesn't cause recursion."""
+        from celery.worker import WorkController
+
+        with patch('celery.fixups.django.symbol_by_name'):
+            with patch('celery.fixups.django.import_module'):
+                with patch('celery.fixups.django.DjangoWorkerFixup.validate_models'):
+                    # Track WorkController instantiations
+                    original_init = WorkController.__init__
+                    instantiation_count = {'count': 0}
+
+                    def tracking_init(self_worker, *args, **kwargs):
+                        instantiation_count['count'] += 1
+                        if instantiation_count['count'] > 2:
+                            raise RecursionError("Too many WorkController instantiations")
+                        return original_init(self_worker, *args, **kwargs)
+
+                    with patch.object(WorkController, '__init__', tracking_init):
+                        django_fixup = DjangoFixup(self.app)
+                        # Accessing worker_fixup should not create WorkController
+                        worker_fixup = django_fixup.worker_fixup
+                        assert worker_fixup is not None
+                        # No WorkController should have been created
+                        assert instantiation_count['count'] == 0
+
+    def test_init_then_install_lifecycle(self):
+        """Test normal lifecycle: init without worker, then set worker, then install."""
+        with patch('celery.fixups.django.symbol_by_name'):
+            with patch('celery.fixups.django.import_module'):
+                # Create fixup without worker
+                fixup = DjangoWorkerFixup(self.app)
+                assert fixup.app is self.app
+
+                # Set worker after init (simulating on_worker_init callback)
+                mock_worker = Mock()
+                mock_worker.pool_cls = 'prefork'
+                fixup.worker = mock_worker
+
+                # Now install should work
+                with patch('celery.fixups.django.signals'):
+                    with patch.object(fixup, '_close_database'):
+                        with patch.object(fixup, 'close_cache'):
+                            fixup.install()
+                            # Should complete without error
