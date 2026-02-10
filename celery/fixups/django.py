@@ -132,7 +132,10 @@ class DjangoWorkerFixup:
 
     def __init__(self, app: "Celery", worker: Optional["WorkController"] = None) -> None:
         self.app = app
-        self.worker = worker or WorkController(app)
+        if worker is not None:
+            self.worker = worker
+        else:
+            self.worker = type("_DefaultWorker", (), {"pool_cls": "celery.concurrency.prefork"})()
         self.db_reuse_max = self.app.conf.get('CELERY_DB_REUSE_MAX', None)
         self._db = cast("DjangoDBModule", import_module('django.db'))
         self._cache = import_module('django.core.cache')
@@ -217,7 +220,13 @@ class DjangoWorkerFixup:
             # Support Django < 4.1
             connections = self._db.connections.all()
 
-        is_prefork = "prefork" in self.worker.pool_cls.__module__
+        pool_cls = self.worker.pool_cls
+        if isinstance(pool_cls, str):
+            is_prefork = "prefork" in pool_cls
+        elif pool_cls is not None:
+            is_prefork = "prefork" in pool_cls.__module__
+        else:
+            is_prefork = True
 
         for conn in connections:
             try:
